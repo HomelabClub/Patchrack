@@ -21,7 +21,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
       - name: Check the frontend script for syntax errors
-        run: node --check app/static/app.js
+        run: node --check app/static/app.js && node --check app/static/veeam.js
 
   build:
     runs-on: ubuntu-latest

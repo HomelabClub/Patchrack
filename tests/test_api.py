@@ -216,6 +216,40 @@ def test_setup_script_installs_the_auto_update_script(client):
     assert "nothing was changed" in script          # a failing visudo check now stops the script
 
 
+def test_veeam_endpoints_without_veeam(client):
+    sid = client.get("/api/servers").json()[0]["id"]
+    assert client.get("/api/servers").json()[0]["veeam"] is None
+    assert client.get("/api/veeam/overview").json()["servers"] == []
+    r = client.post(f"/api/servers/{sid}/veeam/jobs/0000/start", json={}, headers=H)
+    assert r.status_code == 409 and "Veeam Agent wasn't found" in r.json()["detail"]
+    d = client.get(f"/api/servers/{sid}/veeam").json()
+    assert d["snapshot"] == {} and d["sessions"] == []
+    assert client.get(f"/api/servers/{sid}/veeam/browse?path=/x%0Ay").status_code in (400, 409)
+
+
+def test_veeam_job_settings_are_checked_before_anything_runs(client):
+    import json as _json
+    sid = client.get("/api/servers").json()[0]["id"]
+    db.ex("UPDATE servers SET veeam_status='ok', veeam_json=? WHERE id=?",
+          (_json.dumps({"installed": True, "jobs": [], "repos": []}), sid))
+    bad = {"name": "Docs", "kind": "files", "repo": "nas", "includedirs": ["relative"]}
+    r = client.post(f"/api/servers/{sid}/veeam/jobs", json=bad, headers=H)
+    assert r.status_code == 400 and "full path" in r.json()["detail"]
+    r = client.post(f"/api/servers/{sid}/veeam/repos",
+                    json={"name": "n", "kind": "smb", "location": "nas/share", "username": "u"}, headers=H)
+    assert r.status_code == 400 and "//server/share" in r.json()["detail"]
+    assert client.post(f"/api/servers/{sid}/veeam/update", headers=H).status_code == 409
+    srv = next(x for x in client.get("/api/servers").json() if x["id"] == sid)
+    assert srv["veeam"]["status"] == "ok" and srv["veeam"]["jobs"] == []
+    db.ex("UPDATE servers SET veeam_status='unknown', veeam_json=NULL WHERE id=?", (sid,))
+
+
+def test_setup_script_installs_the_veeam_helper(client):
+    script = client.get("/api/ssh-key?username=patchrack").json()["setup_script"]
+    assert "/usr/local/sbin/patchrack-veeam" in script and "$AUTO, $VEEAM" in script
+    assert "\nPRVEEAM\n" in script and "patchrack-veeam $HELPER_VERSION" in script
+
+
 def test_failed_logins_are_rate_limited(client):
     client.post("/api/logout", headers=H)
     for _ in range(5):
@@ -232,3 +266,4 @@ def test_browser_fetches_the_new_interface_after_an_update(client):
     js = client.get(f"/static/app.js?v={VERSION}")
     assert js.status_code == 200 and js.headers["cache-control"] == "no-cache"
     assert client.get("/healthz").json()["version"] == VERSION
+

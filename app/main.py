@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import autoupd, crypto, db, notify, release
+from . import autoupd, crypto, db, notify, release, veeam
 from .jobs import bus, get_server, manager, publish_server, run_scheduled_checks, scheduler_loop, server_public
 from .sshops import SSHOpError, HostKeyChanged, Target, connect, fingerprint, run, test_sudo
 
@@ -28,7 +28,7 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
 log = logging.getLogger("patchrack")
 logging.getLogger("asyncssh").setLevel(logging.WARNING)
 STATIC = Path(__file__).parent / "static"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 # Where the source code of this build lives. AGPL section 13 asks that people using a
 # (modified) copy over the network can get its source, so the app links to it.
 SOURCE_URL = os.environ.get("PATCHRACK_SOURCE_URL", "").strip()
@@ -262,6 +262,9 @@ def delete_server(sid: int, force: bool = False, user: str = Depends(user_requir
         raise HTTPException(409, "Automatic updates are on for this server. Turn them off first, so the "
                                  "cron job is removed from the server.")
     db.ex("DELETE FROM servers WHERE id=?", (sid,))
+    db.ex("DELETE FROM veeam_sessions WHERE server_id=?", (sid,))
+    db.ex("DELETE FROM settings WHERE key IN (?, ?) OR key LIKE ?",
+          (f"veeam_read:{sid}", f"veeam_update:{sid}", f"veeam_missed:{sid}:%"))
     bus.publish("server_deleted", {"id": sid})
     return {"ok": True}
 
@@ -539,6 +542,325 @@ async def auto_update_log(sid: int, previous: bool = False, user: str = Depends(
     return {"path": path, "text": out}
 
 
+# ---- Veeam Agent ---------------------------------------------------------------------------
+def _veeam_row(sid: int):
+    row = get_server(sid)
+    if not row:
+        raise HTTPException(404, "Server not found")
+    if row["veeam_status"] in ("unknown", "none", None):
+        raise HTTPException(409, "Veeam Agent wasn't found on this server. Press Check to look again.")
+    if row["veeam_status"] in ("no_helper", "no_access"):
+        raise HTTPException(409, row["veeam_error"] or "Run this server's setup command again.")
+    return row
+
+
+async def _veeam_run(sid: int, sub: str, stdin: str | None = None, timeout: float = 300) -> tuple[int, str]:
+    row = _veeam_row(sid)
+    t = Target.from_row(row)
+    try:
+        conn, _ = await connect(t)
+    except SSHOpError as exc:
+        raise HTTPException(502, str(exc))
+    try:
+        return await run(conn, t, f"{veeam.HELPER_PATH} {sub}", root=True, stdin=stdin, timeout=timeout)
+    except SSHOpError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        conn.close()
+
+
+def _veeam_message(out: str) -> str:
+    lines = [l.strip() for l in out.strip().splitlines() if l.strip()]
+    return lines[-1] if lines else "Veeam Agent didn't say why"
+
+
+async def _veeam_change(sid: int, args: list[str], refresh: bool = True) -> dict:
+    """Run one veeamconfig command through the helper, then read Veeam Agent again."""
+    log.info("Veeam on server %s: %s", sid, veeam.redact(args))
+    code, out = await _veeam_run(sid, "vc", "\0".join(args))
+    if code != 0:
+        raise HTTPException(400, f"Veeam Agent: {_veeam_message(out)}")
+    if refresh:
+        try:
+            await manager.veeam_refresh(sid)
+        except SSHOpError as exc:
+            log.warning("Veeam refresh failed: %s", exc)
+    return {"ok": True, "output": out.strip()[-2000:], "server": server_public(get_server(sid))}
+
+
+def _snap(row) -> dict:
+    return json.loads(row["veeam_json"]) if row["veeam_json"] else {}
+
+
+def _job(row, jid: str) -> dict:
+    job = next((j for j in _snap(row).get("jobs") or [] if j["id"] == jid.lower().strip("{}")), None)
+    if not job:
+        raise HTTPException(404, "That backup job wasn't found. Refresh and try again.")
+    return job
+
+
+@app.get("/api/veeam/overview")
+def veeam_overview(days: int = 30, user: str = Depends(user_required)):
+    return veeam.overview(max(1, min(days, 365)))
+
+
+@app.get("/api/servers/{sid}/veeam")
+def veeam_details(sid: int, user: str = Depends(user_required)):
+    row = get_server(sid)
+    if not row:
+        raise HTTPException(404, "Server not found")
+    snap = _snap(row)
+    sessions = [dict(r) for r in db.q(
+        "SELECT sid, job_name, type, state, created_at, started_at, finished_at FROM veeam_sessions "
+        "WHERE server_id=? ORDER BY COALESCE(started_at, created_at) DESC LIMIT 200", (sid,))]
+    for j in snap.get("jobs") or []:
+        j["schedule_text"] = veeam.describe_schedule(j.get("schedule"))
+    return {"server": server_public(row), "snapshot": snap, "sessions": sessions,
+            "mount_dir": veeam.MOUNT_DIR}
+
+
+@app.post("/api/servers/{sid}/veeam/refresh")
+async def veeam_refresh(sid: int, user: str = Depends(user_required)):
+    if not get_server(sid):
+        raise HTTPException(404, "Server not found")
+    try:
+        await manager.veeam_refresh(sid)
+    except SSHOpError as exc:
+        raise HTTPException(502, str(exc))
+    return veeam_details(sid, user)
+
+
+@app.get("/api/servers/{sid}/veeam/raw", response_class=PlainTextResponse)
+def veeam_raw(sid: int, user: str = Depends(user_required)):
+    row = get_server(sid)
+    if not row:
+        raise HTTPException(404, "Server not found")
+    return row["veeam_raw"] or "Nothing read yet."
+
+
+class VeeamSchedule(BaseModel):
+    mode: str = Field("off", pattern="^(off|daily|weekdays|every)$")
+    at: str | None = None
+    days: list[int] = Field(default_factory=list, max_length=7)
+    every_hours: int | None = None
+
+
+class VeeamJobIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    kind: str = Field(pattern="^(machine|volumes|files)$")
+    repo: str = Field(min_length=1, max_length=64)
+    objects: list[str] = Field(default_factory=list, max_length=50)
+    includedirs: list[str] = Field(default_factory=list, max_length=100)
+    excludedirs: list[str] = Field(default_factory=list, max_length=100)
+    excludemasks: list[str] = Field(default_factory=list, max_length=100)
+    maxdays: int = Field(7, ge=1, le=9999)
+    compression: int | None = Field(None, ge=0, le=4)
+    prejob: str | None = Field(None, max_length=500)
+    postjob: str | None = Field(None, max_length=500)
+    deleteold: int | None = Field(None, ge=1, le=999)
+    indexall: bool = False
+    nosnap: bool = False
+    activefull_days: list[int] = Field(default_factory=list, max_length=7)
+    schedule: VeeamSchedule = Field(default_factory=VeeamSchedule)
+
+
+def _spec_error(exc: veeam.SpecError):
+    raise HTTPException(400, str(exc))
+
+
+@app.post("/api/servers/{sid}/veeam/jobs")
+async def veeam_job_create(sid: int, body: VeeamJobIn, user: str = Depends(user_required)):
+    try:
+        args = veeam.job_args(body.model_dump())
+    except veeam.SpecError as exc:
+        _spec_error(exc)
+    return await _veeam_change(sid, args)
+
+
+@app.put("/api/servers/{sid}/veeam/jobs/{jid}")
+async def veeam_job_edit(sid: int, jid: str, body: VeeamJobIn, user: str = Depends(user_required)):
+    job = _job(_veeam_row(sid), jid)
+    try:
+        args = veeam.job_args(body.model_dump(), edit_id=job["id"])
+        sched = veeam.schedule_args(body.schedule.model_dump())
+    except veeam.SpecError as exc:
+        _spec_error(exc)
+    res = await _veeam_change(sid, args, refresh=False)
+    if sched:
+        res = await _veeam_change(sid, ["schedule", "set", "--jobid", job["id"], *sched], refresh=False)
+    elif (job.get("schedule") or {}).get("enabled"):
+        res = await _veeam_change(sid, ["schedule", "disable", "--jobid", job["id"]], refresh=False)
+    await manager.veeam_refresh(sid)
+    res["server"] = server_public(get_server(sid))
+    return res
+
+
+class VeeamScheduleToggle(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/servers/{sid}/veeam/jobs/{jid}/schedule")
+async def veeam_job_schedule(sid: int, jid: str, body: VeeamScheduleToggle, user: str = Depends(user_required)):
+    job = _job(_veeam_row(sid), jid)
+    return await _veeam_change(sid, ["schedule", "enable" if body.enabled else "disable", "--jobid", job["id"]])
+
+
+@app.delete("/api/servers/{sid}/veeam/jobs/{jid}")
+async def veeam_job_delete(sid: int, jid: str, user: str = Depends(user_required)):
+    job = _job(_veeam_row(sid), jid)
+    return await _veeam_change(sid, ["job", "delete", "--id", job["id"]])
+
+
+class VeeamStart(BaseModel):
+    activefull: bool = False
+
+
+@app.post("/api/servers/{sid}/veeam/jobs/{jid}/start")
+async def veeam_job_start(sid: int, jid: str, body: VeeamStart, user: str = Depends(user_required)):
+    job = _job(_veeam_row(sid), jid)
+    return _start(sid, "veeam_backup", {"job_id": job["id"], "job_name": job["name"], "activefull": body.activefull})
+
+
+@app.post("/api/servers/{sid}/veeam/sessions/{ssid}/follow")
+async def veeam_session_follow(sid: int, ssid: str, user: str = Depends(user_required)):
+    _veeam_row(sid)
+    r = db.q1("SELECT job_name, state FROM veeam_sessions WHERE server_id=? AND sid=?", (sid, ssid.lower()))
+    if not r:
+        raise HTTPException(404, "Session not found")
+    return _start(sid, "veeam_backup", {"session": ssid.lower(), "job_name": r["job_name"], "job_id": ""})
+
+
+@app.post("/api/servers/{sid}/veeam/sessions/{ssid}/stop")
+async def veeam_session_stop(sid: int, ssid: str, user: str = Depends(user_required)):
+    if not veeam.GUID.fullmatch(ssid):
+        raise HTTPException(400, "Invalid session ID")
+    return await _veeam_change(sid, ["session", "stop", "--id", veeam.guid(ssid)])
+
+
+@app.get("/api/servers/{sid}/veeam/sessions/{ssid}/log", response_class=PlainTextResponse)
+async def veeam_session_log(sid: int, ssid: str, user: str = Depends(user_required)):
+    if not veeam.GUID.fullmatch(ssid):
+        raise HTTPException(400, "Invalid session ID")
+    code, out = await _veeam_run(sid, f"log {veeam.guid(ssid)}", timeout=120)
+    return out
+
+
+class VeeamRepoIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    kind: str = Field(pattern="^(smb|nfs|local)$")
+    location: str = Field(min_length=1, max_length=500)
+    username: str | None = Field(None, max_length=200)
+    password: str | None = Field(None, max_length=500)
+    domain: str | None = Field(None, max_length=200)
+    options: str | None = Field(None, max_length=500)
+
+
+@app.post("/api/servers/{sid}/veeam/repos")
+async def veeam_repo_create(sid: int, body: VeeamRepoIn, user: str = Depends(user_required)):
+    try:
+        args = veeam.repo_args(body.model_dump())
+    except veeam.SpecError as exc:
+        _spec_error(exc)
+    return await _veeam_change(sid, args)
+
+
+def _repo_id(row, rid: str) -> str:
+    rid = veeam.guid(rid)
+    if not any(r["id"] == rid for r in _snap(row).get("repos") or []):
+        raise HTTPException(404, "That repository wasn't found. Refresh and try again.")
+    return rid
+
+
+@app.delete("/api/servers/{sid}/veeam/repos/{rid}")
+async def veeam_repo_delete(sid: int, rid: str, user: str = Depends(user_required)):
+    return await _veeam_change(sid, ["repository", "delete", "--id", _repo_id(_veeam_row(sid), rid)])
+
+
+@app.post("/api/servers/{sid}/veeam/repos/{rid}/rescan")
+async def veeam_repo_rescan(sid: int, rid: str, user: str = Depends(user_required)):
+    return await _veeam_change(sid, ["repository", "rescan", "--id", _repo_id(_veeam_row(sid), rid)])
+
+
+@app.get("/api/servers/{sid}/veeam/backups/{bid}/points")
+async def veeam_points(sid: int, bid: str, user: str = Depends(user_required)):
+    if not veeam.GUID.fullmatch(bid):
+        raise HTTPException(400, "Invalid backup ID")
+    row = _veeam_row(sid)
+    code, out = await _veeam_run(sid, f"points {veeam.guid(bid)}", timeout=120)
+    if code != 0:
+        raise HTTPException(400, f"Veeam Agent: {_veeam_message(out)}")
+    points = veeam.parse_points(out, _snap(row).get("tz", "+0000"))
+    return sorted(points, key=lambda p: p["created_at"] or 0, reverse=True)
+
+
+@app.delete("/api/servers/{sid}/veeam/backups/{bid}")
+async def veeam_backup_delete(sid: int, bid: str, user: str = Depends(user_required)):
+    if not veeam.GUID.fullmatch(bid):
+        raise HTTPException(400, "Invalid backup ID")
+    return await _veeam_change(sid, ["backup", "delete", "--id", veeam.guid(bid)])
+
+
+class VeeamMount(BaseModel):
+    point: str
+
+
+@app.post("/api/servers/{sid}/veeam/mount")
+async def veeam_mount(sid: int, body: VeeamMount, user: str = Depends(user_required)):
+    if not veeam.GUID.fullmatch(body.point):
+        raise HTTPException(400, "Invalid restore point")
+    code, out = await _veeam_run(sid, f"mount {veeam.guid(body.point)}", timeout=600)
+    if code != 0 or "mounted=" not in out:
+        raise HTTPException(400, f"Mounting failed: {_veeam_message(out)}")
+    await manager.veeam_refresh(sid)
+    return {"ok": True, "dir": veeam.MOUNT_DIR}
+
+
+@app.post("/api/servers/{sid}/veeam/unmount")
+async def veeam_unmount(sid: int, user: str = Depends(user_required)):
+    code, out = await _veeam_run(sid, "unmount", timeout=300)
+    if code != 0:
+        raise HTTPException(400, f"Unmounting failed: {_veeam_message(out)}")
+    await manager.veeam_refresh(sid)
+    return {"ok": True}
+
+
+@app.get("/api/servers/{sid}/veeam/browse")
+async def veeam_browse(sid: int, path: str = "/", user: str = Depends(user_required)):
+    if any(c in path for c in "\n\r\0") or len(path) > 4000:
+        raise HTTPException(400, "Invalid path")
+    import shlex
+    code, out = await _veeam_run(sid, f"browse {shlex.quote(path or '/')}", timeout=120)
+    if code != 0:
+        raise HTTPException(400, _veeam_message(out))
+    return {"path": path or "/", "original": veeam.original_path(path or "/"), "items": veeam.parse_browse(out)}
+
+
+class VeeamRestoreItem(BaseModel):
+    path: str = Field(min_length=1, max_length=4000)
+    target: str = Field(min_length=1, max_length=4000)
+
+
+class VeeamRestore(BaseModel):
+    items: list[VeeamRestoreItem] = Field(min_length=1, max_length=500)
+
+
+@app.post("/api/servers/{sid}/veeam/restore")
+async def veeam_restore(sid: int, body: VeeamRestore, user: str = Depends(user_required)):
+    _veeam_row(sid)
+    for it in body.items:
+        if any(c in it.path + it.target for c in "\0\n\r") or not it.target.startswith("/"):
+            raise HTTPException(400, f"The target must be a full path: {it.target}")
+    return _start(sid, "veeam_restore", {"items": [it.model_dump() for it in body.items]})
+
+
+@app.post("/api/servers/{sid}/veeam/update")
+async def veeam_agent_update(sid: int, user: str = Depends(user_required)):
+    row = _veeam_row(sid)
+    if not _snap(row).get("update"):
+        raise HTTPException(409, "No Veeam Agent update is known. Press Check first.")
+    return _start(sid, "veeam_update")
+
+
 @app.post("/api/check-all")
 async def check_all(user: str = Depends(user_required)):
     asyncio.create_task(run_scheduled_checks("manual"))
@@ -663,6 +985,12 @@ class SettingsIn(BaseModel):
     notify_unreachable: bool
     notify_release_available: bool = True
     notify_container_updates: bool = True
+    notify_backup_failed: bool = True
+    notify_backup_warning: bool = True
+    notify_backup_success: bool = False
+    notify_backup_missed: bool = True
+    notify_veeam_update: bool = True
+    veeam_poll_minutes: int = Field(15, ge=5, le=1440)
     notify_reminder: str = Field("daily", pattern="^(daily|every|never)$")
     pushover_enabled: bool
     pushover_token: str | None = None   # empty = keep
@@ -674,6 +1002,8 @@ class SettingsIn(BaseModel):
 
 PLAIN_KEYS = ["schedule_enabled", "check_interval_hours", "max_parallel", "reboot_timeout_min",
               "notify_updates_found", "notify_update_done", "notify_update_failed", "notify_unreachable", "notify_container_updates", "notify_release_available",
+              "notify_backup_failed", "notify_backup_warning", "notify_backup_success", "notify_backup_missed",
+              "notify_veeam_update", "veeam_poll_minutes",
               "notify_reminder",
               "pushover_enabled", "prowl_enabled", "app_url"]
 
@@ -783,13 +1113,18 @@ AUTO=/usr/local/sbin/patchrack-auto-update
 cat > "$AUTO.new" <<'PRAUTO'
 @AUTO_SOURCE@PRAUTO
 install -m 755 -o root -g root "$AUTO.new" "$AUTO"; rm -f "$AUTO.new"
+# Veeam Agent: Patchrack reads and manages it only through this script
+VEEAM=/usr/local/sbin/patchrack-veeam
+cat > "$VEEAM.new" <<'PRVEEAM'
+@VEEAM_SOURCE@PRVEEAM
+install -m 755 -o root -g root "$VEEAM.new" "$VEEAM"; rm -f "$VEEAM.new"
 APT=$(command -v apt-get); DPKG=$(command -v dpkg); SCTL=$(command -v systemctl)
 DOCKER=$(command -v docker || true)
 T=$(mktemp)
 cat > "$T" <<EOF
-# Managed by Patchrack: lets $U run updates, automatic updates, release upgrades, Docker and reboot
+# Managed by Patchrack: lets $U run updates, automatic updates, release upgrades, Veeam Agent, Docker and reboot
 Defaults:$U env_keep += "DEBIAN_FRONTEND NEEDRESTART_MODE APT_LISTCHANGES_FRONTEND LC_ALL"
-$U ALL=(root) NOPASSWD: $APT, $DPKG --configure -a, $SCTL reboot, $HELPER, $AUTO${DOCKER:+, $DOCKER}
+$U ALL=(root) NOPASSWD: $APT, $DPKG --configure -a, $SCTL reboot, $HELPER, $AUTO, $VEEAM${DOCKER:+, $DOCKER}
 EOF
 visudo -cf "$T" >/dev/null || { echo "The sudo rules didn't pass visudo's check; nothing was changed."; rm -f "$T"; exit 1; }
 install -m 440 -o root -g root "$T" /etc/sudoers.d/patchrack
@@ -799,7 +1134,8 @@ PATCHRACK"""
     def nl(text: str) -> str:
         return text if text.endswith("\n") else text + "\n"
     return (script.replace("@USER@", username).replace("@KEY@", pub)
-            .replace("@HELPER_SOURCE@", nl(release.HELPER_SOURCE)).replace("@AUTO_SOURCE@", nl(autoupd.SOURCE)))
+            .replace("@HELPER_SOURCE@", nl(release.HELPER_SOURCE)).replace("@AUTO_SOURCE@", nl(autoupd.SOURCE))
+            .replace("@VEEAM_SOURCE@", nl(veeam.HELPER_SOURCE)))
 
 
 # ---- frontend ---------------------------------------------------------------------------
@@ -815,7 +1151,8 @@ app.mount("/static", _RevalidatedStatic(directory=STATIC), name="static")
 # the page names the version in its script and style links, so a new version is always fetched
 _INDEX = ((STATIC / "index.html").read_text()
           .replace('/static/app.css"', f'/static/app.css?v={VERSION}"')
-          .replace('/static/app.js"', f'/static/app.js?v={VERSION}"'))
+          .replace('/static/app.js"', f'/static/app.js?v={VERSION}"')
+          .replace('/static/veeam.js"', f'/static/veeam.js?v={VERSION}"'))
 
 
 @app.get("/healthz")

@@ -76,6 +76,20 @@ CREATE TABLE IF NOT EXISTS server_groups (
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS veeam_sessions (
+    id INTEGER PRIMARY KEY,
+    server_id INTEGER NOT NULL,
+    sid TEXT NOT NULL,              -- Veeam's session ID
+    job_name TEXT,
+    type TEXT,                      -- Backup, ...
+    state TEXT,                     -- Running, Success, Warning, Failed, Stopped
+    created_at REAL,
+    started_at REAL,
+    finished_at REAL,
+    notified INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(server_id, sid)
+);
+CREATE INDEX IF NOT EXISTS idx_veeam_sessions ON veeam_sessions(server_id, started_at DESC);
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY,
     at REAL NOT NULL,
@@ -98,6 +112,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_unreachable": True,
     "notify_container_updates": True,
     "notify_release_available": True,
+    "notify_backup_failed": True,
+    "notify_backup_warning": True,
+    "notify_backup_success": False,
+    "notify_backup_missed": True,
+    "notify_veeam_update": True,
+    "veeam_poll_minutes": 15,
     "notify_reminder": "daily",          # daily | every | never: repeat messages about waiting updates
     "last_notified_updates_found": 0,
     "last_notified_container_updates": 0,
@@ -140,6 +160,11 @@ MIGRATIONS = {
     "auto_config": "TEXT",                     # {"hour", "minute", "days", "containers"}
     "auto_state": "TEXT",                      # last `patchrack-auto-update status` read
     "auto_seen": "TEXT",                       # last run that was reported (notifications)
+    "veeam_status": "TEXT NOT NULL DEFAULT 'unknown'",   # unknown|none|ok|no_helper|no_access|error
+    "veeam_json": "TEXT",                      # last read of Veeam Agent (jobs, repositories, ...)
+    "veeam_raw": "TEXT",                       # its raw text, for troubleshooting
+    "veeam_error": "TEXT",
+    "veeam_checked_at": "REAL",
 }
 
 

@@ -62,8 +62,8 @@ function fmtBytes(n) {
   while (Math.abs(n) >= 1000 && i < u.length - 1) { n /= 1000; i++; }
   return i < 2 ? `${Math.round(n)} ${u[i]}` : `${n.toFixed(1)} ${u[i]}`;
 }
-const JOB_VERB = { check: "Checking", update: "Updating", docker_update: "Updating containers on", docker_prune: "Cleaning up Docker on", release_upgrade: "Upgrading the release of", auto_setup: "Changing automatic updates on" };
-const JOB_NOUN = { check: "Check", update: "Update", docker_update: "Container update", docker_prune: "Docker clean-up", release_upgrade: "Release upgrade", auto_setup: "Automatic updates" };
+const JOB_VERB = { check: "Checking", update: "Updating", docker_update: "Updating containers on", docker_prune: "Cleaning up Docker on", release_upgrade: "Upgrading the release of", auto_setup: "Changing automatic updates on", veeam_backup: "Backing up", veeam_restore: "Restoring files on", veeam_update: "Updating Veeam Agent on" };
+const JOB_NOUN = { check: "Check", update: "Update", docker_update: "Container update", docker_prune: "Docker clean-up", release_upgrade: "Release upgrade", auto_setup: "Automatic updates", veeam_backup: "Veeam backup", veeam_restore: "File restore", veeam_update: "Veeam Agent update" };
 function shortRelease(name) { return String(name || "").replace(/^(Ubuntu|Debian) /, ""); }
 function groupName(id) { const g = S.groups.find((x) => x.id === id); return g ? g.name : ""; }
 function containerUpdates(s) { return s.docker_status === "ok" && s.docker ? s.docker.updates || 0 : 0; }
@@ -109,7 +109,7 @@ function statusOf(s) {
   const job = s.busy && S.jobs.get(s.busy);
   if (s.busy) {
     const kind = job ? job.kind : "check";
-    const label = { check: "Checking…", update: "Updating…", docker_update: "Updating containers…", docker_prune: "Cleaning up Docker…", release_upgrade: "Upgrading release…", auto_setup: "Setting up automatic updates…" }[kind] || "Working…";
+    const label = { check: "Checking…", update: "Updating…", docker_update: "Updating containers…", docker_prune: "Cleaning up Docker…", release_upgrade: "Upgrading release…", auto_setup: "Setting up automatic updates…", veeam_backup: "Backing up…", veeam_restore: "Restoring files…", veeam_update: "Updating Veeam Agent…" }[kind] || "Working…";
     return { led: "busy", cls: "busy", label, sub: job ? job.phase : "" };
   }
   const cu = containerUpdates(s);
@@ -132,7 +132,7 @@ function statusOf(s) {
 /* ---------- routing ---------- */
 function view() {
   const v = location.hash.replace(/^#\/?/, "") || "servers";
-  return ["servers", "history", "settings"].includes(v) ? v : "servers";
+  return ["servers", "backups", "history", "settings"].includes(v) ? v : "servers";
 }
 window.addEventListener("hashchange", () => render());
 
@@ -158,7 +158,10 @@ function connectEvents() {
   S.events = es;
   es.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === "server") { S.servers.set(msg.data.id, msg.data); refreshRack(msg.data.id); }
+    if (msg.type === "server") {
+      S.servers.set(msg.data.id, msg.data); refreshRack(msg.data.id);
+      document.dispatchEvent(new CustomEvent("pd:server", { detail: msg.data }));
+    }
     else if (msg.type === "server_deleted") { S.servers.delete(msg.data.id); refreshRack(); }
     else if (msg.type === "groups") {
       S.groups = msg.data.groups;
@@ -193,6 +196,7 @@ function render() {
       <a class="brand" href="#/servers" aria-label="Homelab Club Patchrack">${BRAND}<span class="brand-text">Patchrack<small>by Homelab Club</small></span></a>
       <nav class="nav" aria-label="Main">
         <a href="#/servers" ${v === "servers" ? 'aria-current="page"' : ""}>Servers</a>
+        <a href="#/backups" ${v === "backups" ? 'aria-current="page"' : ""}>Backups</a>
         <a href="#/history" ${v === "history" ? 'aria-current="page"' : ""}>History</a>
         <a href="#/settings" ${v === "settings" ? 'aria-current="page"' : ""}>Settings</a>
       </nav>
@@ -202,6 +206,7 @@ function render() {
     <main id="main"></main>`;
   $('[data-action="logout"]').onclick = async () => { await api("POST", "/api/logout"); S.events?.close(); S.session.user = null; render(); };
   if (v === "servers") renderServers();
+  else if (v === "backups") renderBackups();
   else if (v === "history") renderHistory();
   else renderSettings();
 }
@@ -395,6 +400,7 @@ function unitHTML(s) {
       </span>
     </div>
     ${dockerStripHTML(s)}
+    ${veeamStripHTML(s)}
     ${open ? detailHTML(s) : ""}
   </div>`;
 }
@@ -421,6 +427,7 @@ function detailHTML(s) {
   if (s.notes) body += `<div class="muted">${esc(s.notes)}</div>`;
   body += autoHTML(s);
   body += releaseHTML(s);
+  body += veeamHTML(s);
   body += dockerHTML(s);
   return `<div class="unit-detail">
     <div class="detail-meta">${meta.join("")}</div>
@@ -555,7 +562,7 @@ function bindRack() {
     if (!unit) return;
     const id = +unit.dataset.id, s = S.servers.get(id);
     const act = e.target.closest("[data-act]")?.dataset.act;
-    if (act) { e.stopPropagation(); if (act === "auto") e.preventDefault(); return unitAction(act, s); }
+    if (act) { e.stopPropagation(); if (act === "auto") e.preventDefault(); return unitAction(act, s, e.target.closest("[data-act]")); }
     if (e.target.closest("[data-toggle]")) toggleUnit(id);
   });
   rack.addEventListener("change", (e) => {
@@ -582,8 +589,9 @@ function toggleUnit(id) {
   $(`.unit[data-id="${id}"] [data-toggle]`)?.focus();
 }
 
-async function unitAction(act, s) {
+async function unitAction(act, s, el) {
   try {
+    if (act === "veeam" || act.startsWith("vm-")) return await veeamAction(act, s, el);
     if (act === "check") { const j = await api("POST", `/api/servers/${s.id}/check`); S.jobs.set(j.id, j); }
     else if (act === "update") openUpdate(s);
     else if (act === "watch") openJob(s.busy);
@@ -755,6 +763,12 @@ function openJob(jobId) {
     } else if (j.kind === "docker_update") {
       good = ok && !r.remaining;
       title = ok ? (good ? "All containers are up to date" : "Containers updated") : (r.updated && r.updated.length ? "Some containers failed to update" : "Container update failed");
+    } else if (j.kind === "veeam_backup") {
+      good = ok && (r.state === "Success"); title = ok ? (r.state === "Warning" ? "Backup finished with warnings" : "Backup finished") : "Backup failed";
+    } else if (j.kind === "veeam_restore") {
+      good = ok; title = ok ? "Files restored" : "Restore failed";
+    } else if (j.kind === "veeam_update") {
+      good = ok; title = ok ? "Veeam Agent updated" : "Veeam Agent update failed";
     } else if (j.kind === "auto_setup") {
       good = ok; title = ok ? (j.summary.startsWith("Automatic updates are on") ? "Automatic updates are on" : "Automatic updates are off") : "Automatic updates weren't changed";
     } else if (j.kind === "release_upgrade") {
@@ -1266,7 +1280,7 @@ async function renderHistory() {
   main.innerHTML = `<div class="page-head"><div><h1>History</h1><p>Every check and update, newest first.</p></div>
     <div class="fleet-actions"><select id="hf" aria-label="Filter by server" style="width:200px"><option value="">All servers</option>
       ${sortedServers().map((s) => `<option value="${s.id}" ${S.historyFilter === s.id ? "selected" : ""}>${esc(s.name)}</option>`).join("")}</select>
-      <select id="hk" aria-label="Filter by kind" style="width:150px"><option value="">Everything</option><option value="update">System updates</option><option value="docker_update">Container updates</option><option value="docker_prune">Docker clean-ups</option><option value="release_upgrade">Release upgrades</option><option value="auto_setup">Automatic updates</option><option value="check">Checks</option></select></div></div>
+      <select id="hk" aria-label="Filter by kind" style="width:150px"><option value="">Everything</option><option value="update">System updates</option><option value="docker_update">Container updates</option><option value="docker_prune">Docker clean-ups</option><option value="release_upgrade">Release upgrades</option><option value="auto_setup">Automatic updates</option><option value="veeam_backup">Veeam backups</option><option value="veeam_restore">File restores</option><option value="veeam_update">Veeam Agent updates</option><option value="check">Checks</option></select></div></div>
     <div class="list" id="hl"><div class="empty"><p>Loading…</p></div></div>`;
   const load = async () => {
     const sid = $("#hf").value;
@@ -1375,6 +1389,17 @@ async function renderSettings() {
         ${sw("n-rel", st.notify_release_available, "New release available", "When a scheduled check finds a new Ubuntu or Debian release.")}
         ${sw("n-unr", st.notify_unreachable, "Server unreachable", "When a scheduled check can't connect.")}
       </div>
+      <div class="subcard">
+        <div><b>Veeam backups</b><p class="muted" style="margin:4px 0 0;font-size:13.5px">Patchrack looks for finished backups every few minutes on machines with Veeam Agent.</p></div>
+        ${sw("n-bfail", st.notify_backup_failed, "Backup failed", "Sent with high priority.")}
+        ${sw("n-bwarn", st.notify_backup_warning, "Backup finished with warnings", "")}
+        ${sw("n-bok", st.notify_backup_success, "Backup finished", "One message for every good backup. Off by default.")}
+        ${sw("n-bmiss", st.notify_backup_missed, "Backup missed", "When a scheduled job hasn't made a good backup for longer than its schedule allows.")}
+        ${sw("n-vupd", st.notify_veeam_update, "Veeam Agent update available", "")}
+        <div class="field" style="max-width:calc(50% - 6px)"><label for="s-vpoll">Look for finished backups every</label><select id="s-vpoll">
+          ${[5, 15, 30, 60].map((m) => `<option value="${m}" ${+st.veeam_poll_minutes === m ? "selected" : ""}>${m} minutes</option>`).join("")}
+          ${[5, 15, 30, 60].includes(+st.veeam_poll_minutes) ? "" : `<option value="${st.veeam_poll_minutes}" selected>${st.veeam_poll_minutes} minutes</option>`}</select></div>
+      </div>
       <div class="field" style="max-width:calc(50% - 6px)"><label for="n-rem">Remind me about waiting updates</label><select id="n-rem">
         ${remind.map(([v, t]) => `<option value="${v}" ${(st.notify_reminder || "daily") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
         <span class="hint">New updates are always reported at the next scheduled check. Reminders repeat the list while updates are waiting.</span></div>
@@ -1423,6 +1448,8 @@ async function renderSettings() {
     notify_updates_found: $("#n-found").checked, notify_update_done: $("#n-done").checked,
     notify_update_failed: $("#n-fail").checked, notify_unreachable: $("#n-unr").checked, notify_release_available: $("#n-rel").checked, notify_container_updates: $("#n-cont").checked,
     notify_reminder: $("#n-rem").value,
+    notify_backup_failed: $("#n-bfail").checked, notify_backup_warning: $("#n-bwarn").checked, notify_backup_success: $("#n-bok").checked,
+    notify_backup_missed: $("#n-bmiss").checked, notify_veeam_update: $("#n-vupd").checked, veeam_poll_minutes: +$("#s-vpoll").value || 15,
     pushover_enabled: $("#po-on").checked, pushover_token: $("#po-token").value.trim() || null, pushover_user: $("#po-user").value.trim() || null,
     prowl_enabled: $("#pr-on").checked, prowl_apikey: $("#pr-key").value.trim() || null, app_url: $("#s-url").value.trim(),
   });

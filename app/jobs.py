@@ -6,11 +6,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
 
-from . import autoupd, db, dockerops, notify, release
+from . import autoupd, db, dockerops, notify, release, veeam
 from .sshops import Facts, HostKeyChanged, SSHOpError, Target, connect, fingerprint, gather_facts, run, \
     wait_for_reboot, APT_OPTS
 
@@ -62,6 +63,9 @@ def server_public(row) -> dict:
     d.pop("release_json", None)
     d["auto"] = autoupd.public(row)
     for k in ("auto_config", "auto_state", "auto_seen"):
+        d.pop(k, None)
+    d["veeam"] = veeam.public(row)
+    for k in ("veeam_json", "veeam_raw", "veeam_error"):
         d.pop(k, None)
     d["has_custom_key"] = bool(row["private_key_enc"])
     d["has_passphrase"] = bool(row["passphrase_enc"])
@@ -163,7 +167,8 @@ class JobManager:
         self._prune()
         runner = {"check": self._check, "update": self._update, "docker_update": self._docker_update,
                   "docker_prune": self._docker_prune, "release_upgrade": self._release_upgrade,
-                  "auto_setup": self._auto_setup}[kind]
+                  "auto_setup": self._auto_setup, "veeam_backup": self._veeam_backup,
+                  "veeam_restore": self._veeam_restore, "veeam_update": self._veeam_update}[kind]
         job.task = asyncio.create_task(self._wrap(job, runner))
         bus.publish("job", job.public())
         publish_server(sid)
@@ -182,7 +187,7 @@ class JobManager:
                 job.status, job.summary = "failed", str(exc)
                 await job.log(str(exc), "error")
                 unreachable = str(exc).startswith("Could not reach")
-                if unreachable or not (job.kind.startswith("docker") or job.kind == "auto_setup"):
+                if unreachable or not (job.kind.startswith(("docker", "veeam")) or job.kind == "auto_setup"):
                     self._mark_error(job.server_id, "unreachable" if unreachable else "error", str(exc))
             except asyncio.CancelledError:
                 job.status, job.summary = "failed", "Cancelled"
@@ -191,7 +196,7 @@ class JobManager:
                 log.exception("job %s crashed", job.id)
                 job.status, job.summary = "failed", f"Unexpected error: {exc}"
                 await job.log(job.summary, "error")
-                if job.kind != "auto_setup":
+                if job.kind != "auto_setup" and not job.kind.startswith("veeam"):
                     self._mark_error(job.server_id, "error", job.summary)
         job.finished_at = time.time()
         job.phase = "Finished" if job.status == "success" else "Failed"
@@ -214,6 +219,11 @@ class JobManager:
                 await notify.event("update_done", f"{job.server_name}: release upgrade finished", job.summary)
             else:
                 await notify.event("update_failed", f"{job.server_name}: release upgrade failed", job.summary, 1)
+        elif job.kind == "veeam_update":
+            if job.status == "success":
+                await notify.event("update_done", f"{job.server_name}: Veeam Agent updated", job.summary)
+            else:
+                await notify.event("update_failed", f"{job.server_name}: Veeam Agent update failed", job.summary, 1)
         elif job.kind == "docker_update":
             if job.status == "success":
                 await notify.event("update_done", f"{job.server_name}: containers updated", job.summary)
@@ -257,7 +267,7 @@ class JobManager:
         read_only = bool(job.options.get("auto_read")) and bool(row["auto_enabled"])
         conn = await self._connect(job, t)
         apt_error = None
-        docker = rel = None
+        docker = rel = vsnap = None
         try:
             if read_only:
                 # automatic updates are on: only read what the server's own runs did
@@ -265,6 +275,7 @@ class JobManager:
                 await job.log("Automatic updates are on for this server, so Patchrack only reads the "
                               "results. Press Check on the server for a full check.", "info")
                 facts = await gather_facts(conn, t, refresh=False)
+                vsnap = await self._check_veeam(job, conn, t)
             else:
                 await job.set_phase("Refreshing package lists")
                 try:
@@ -274,6 +285,7 @@ class JobManager:
                 except SSHOpError as exc:
                     apt_error = exc
                 docker = await self._check_docker(job, conn, t)
+                vsnap = await self._check_veeam(job, conn, t)
                 if not apt_error:
                     await job.set_phase("Looking for a new release")
                     rel = await release.detect(conn, t, facts)
@@ -293,6 +305,11 @@ class JobManager:
             job.summary = job.summary.rstrip(".") + f"; {u} container update{'' if u == 1 else 's'}."
         if rel and rel.get("available"):
             job.summary = job.summary.rstrip(".") + f"; {rel['target_name']} is available."
+        if vsnap and vsnap.get("installed"):
+            bad = [j["name"] for j in (veeam.public(get_server(t.id)) or {}).get("jobs", [])
+                   if (j.get("last") or {}).get("state") in ("Failed", "Stopped") or j.get("overdue")]
+            if bad:
+                job.summary = job.summary.rstrip(".") + f"; Veeam needs attention: {', '.join(bad)}."
         auto = autoupd.parse_status(facts.auto_status) if facts.auto_helper else {}
         if row["auto_enabled"] and (auto.get("last") or {}).get("state") not in (None, "none", "running"):
             job.summary = job.summary.rstrip(".") + ". Last automatic update: " + \
@@ -383,6 +400,196 @@ class JobManager:
                            + ". The server reboots by itself when an update needs it.")
         else:
             job.summary = "Automatic updates are off. The cron job and its settings were removed from the server."
+        await job.log(job.summary, "result")
+
+    # ---- Veeam Agent ----
+    async def _check_veeam(self, job: Job | None, conn, t: Target) -> dict | None:
+        """Read Veeam Agent if it's installed. Never raises: Veeam is optional."""
+        try:
+            code, out = await run(conn, t, "command -v veeamconfig >/dev/null 2>&1 && echo VEEAM=1 || echo VEEAM=0; "
+                                  f"{veeam.HELPER_PATH} version 2>/dev/null || true", timeout=30)
+            if "VEEAM=1" not in out:
+                veeam.store(t.id, None, "none")
+                return None
+            m = re.search(r"patchrack-veeam (\d+)", out)
+            if not m or int(m.group(1)) < veeam.HELPER_VERSION:
+                veeam.store(t.id, None, "no_helper", "Veeam Agent is installed, but Patchrack's Veeam script isn't "
+                            "on this server yet. Run this server's setup command again.")
+                return None
+            if job:
+                await job.set_phase("Reading Veeam Agent")
+            code, out = await run(conn, t, f"{veeam.HELPER_PATH} snapshot", root=True, timeout=300)
+            if code != 0:
+                raise SSHOpError(out.strip().splitlines()[-1] if out.strip() else f"exit code {code}")
+            snap = veeam.parse_snapshot(out)
+            await self._store_veeam(t, snap, out, conn)
+            return snap
+        except SSHOpError as exc:
+            status = "no_access" if "sudo refused" in str(exc) else "error"
+            veeam.store(t.id, None, status, str(exc))
+            if job:
+                await job.log(f"Veeam Agent check failed: {exc}", "warn")
+        except Exception as exc:  # never let Veeam trouble hide the apt result
+            log.exception("Veeam check failed for %s", t.name)
+            veeam.store(t.id, None, "error", f"Reading Veeam Agent failed: {exc}")
+            if job:
+                await job.log(f"Veeam Agent check failed: {exc}", "warn")
+        return None
+
+    async def _store_veeam(self, t: Target, snap: dict, raw: str | None, conn=None) -> None:
+        if not snap.get("installed"):
+            veeam.store(t.id, None, "none")
+            return
+        veeam.store(t.id, snap, "ok", "; ".join(snap.get("errors") or []) or None, raw)
+        finished = veeam.ingest(t.id, t.name, snap.get("sessions") or [])
+        if conn is not None:
+            for s in finished[:10]:
+                try:
+                    _, info = await run(conn, t, f"{veeam.HELPER_PATH} sinfo {s['id']}", root=True, timeout=60)
+                    s.update({k: v for k, v in veeam.refine(t.id, s["id"], info, snap.get("tz", "+0000")).items() if v})
+                except SSHOpError:
+                    break
+        try:
+            await veeam.announce(t.name, finished)
+            row = get_server(t.id)
+            await veeam.check_alerts(t.id, t.name, json.loads(row["veeam_json"]))
+        except Exception:
+            log.exception("Veeam notifications failed for %s", t.name)
+
+    async def veeam_refresh(self, sid: int) -> None:
+        """A full read of Veeam Agent outside a check, after a change made from Patchrack."""
+        row = get_server(sid)
+        t = Target.from_row(row)
+        conn, _ = await connect(t)
+        try:
+            await self._check_veeam(None, conn, t)
+        finally:
+            conn.close()
+        publish_server(sid)
+
+    async def _veeam_cmd(self, conn, t: Target, sub: str, *, stdin: str | None = None, timeout: float = 300,
+                         on_line=None) -> tuple[int, str]:
+        return await run(conn, t, f"{veeam.HELPER_PATH} {sub}", root=True, stdin=stdin, timeout=timeout,
+                         on_line=on_line)
+
+    async def _veeam_backup(self, job: Job) -> None:
+        o = job.options
+        row = get_server(job.server_id)
+        t = Target.from_row(row)
+        conn = await self._connect(job, t)
+        state, seen, sid = "", 0, o.get("session")
+        try:
+            if not sid:
+                await job.set_phase(f"Starting {o['job_name']}" + (" (active full)" if o.get("activefull") else ""))
+                args = ["job", "start", "--id", o["job_id"]] + (["--activefull"] if o.get("activefull") else [])
+                code, out = await self._veeam_cmd(conn, t, "vc", stdin="\0".join(args), timeout=120)
+                for line in out.splitlines():
+                    await job.log(line)
+                m = re.search(r"Session ID:.*", out)
+                sid = veeam.guid(m.group(0)) if m else ""
+                if code != 0 or not sid:
+                    raise SSHOpError(out.strip().splitlines()[-1] if out.strip() else "Veeam didn't start the job")
+            job.result = {"session": sid}
+            await job.set_phase("Backing up")
+            started, failures = time.time(), 0
+            while True:
+                await asyncio.sleep(5 if time.time() - started < 120 else 15)
+                try:
+                    _, info = await self._veeam_cmd(conn, t, f"sinfo {sid}", timeout=60)
+                    _, text = await self._veeam_cmd(conn, t, f"log {sid}", timeout=60)
+                    failures = 0
+                except SSHOpError as exc:
+                    failures += 1
+                    if failures > 10:
+                        raise SSHOpError(f"Lost the connection while following the backup ({exc}). The backup "
+                                         "keeps running on the server; its result shows up in Backups.")
+                    await job.log(f"Connection problem, trying again: {exc}", "warn")
+                    conn.close()
+                    await asyncio.sleep(20)
+                    conn, _ = await connect(t)
+                    continue
+                lines = text.splitlines()
+                if len(lines) < seen:       # the log view is the last 3000 lines; start over
+                    seen = 0
+                for line in lines[seen:]:
+                    lvl = "error" if "[error]" in line else "warn" if "[warn" in line else "out"
+                    await job.log(line, lvl)
+                seen = len(lines)
+                state = veeam.keyvals(info).get("state", "")
+                job.result = {"session": sid, "state": state}
+                if state in veeam.FINAL:
+                    break
+                if time.time() - started > 24 * 3600:
+                    raise SSHOpError("The backup is still running after 24 hours. Patchrack stopped following "
+                                     "it; its result shows up in Backups.")
+            await job.set_phase("Reading the result")
+            await self._check_veeam(None, conn, t)
+        finally:
+            conn.close()
+        took = int(time.time() - job.started_at) // 60
+        job.summary = f"{o['job_name']}: {state.lower()}" + (f" after {took} min." if took else ".")
+        if state in ("Failed", "Stopped"):
+            raise SSHOpError(f"Backup {o['job_name']} {state.lower()}. The log above shows why.")
+        await job.log(job.summary, "result")
+
+    async def _veeam_restore(self, job: Job) -> None:
+        items = job.options["items"]
+        row = get_server(job.server_id)
+        t = Target.from_row(row)
+        conn = await self._connect(job, t)
+        try:
+            await job.set_phase(f"Restoring {len(items)} item{'' if len(items) == 1 else 's'}")
+            for it in items:
+                await job.log(f"{it['path']} -> {it['target']}", "cmd")
+            pairs = "\0".join(x for it in items for x in (it["path"], it["target"]))
+            code, out = await self._veeam_cmd(conn, t, "restore", stdin=pairs, timeout=6 * 3600, on_line=job.log)
+        finally:
+            conn.close()
+        ok = sum(1 for l in out.splitlines() if l.startswith("OK "))
+        bad = sum(1 for l in out.splitlines() if l.startswith("FAILED "))
+        job.result = {"restored": ok, "failed": bad}
+        job.summary = (f"Restored {ok} item{'' if ok == 1 else 's'}" + (f"; {bad} failed" if bad else "") +
+                       ". Where a file already existed, the old one was kept with a ~1~ ending.")
+        if code != 0 and not ok:
+            raise SSHOpError(out.strip().splitlines()[-1] if out.strip() else "The restore failed")
+        if bad:
+            raise SSHOpError(job.summary)
+        await job.log(job.summary, "result")
+
+    async def _veeam_update(self, job: Job) -> None:
+        row = get_server(job.server_id)
+        snap = json.loads(row["veeam_json"]) if row["veeam_json"] else {}
+        upd = snap.get("update") or {}
+        pkgs = [p for p in upd.get("packages") or [] if re.match(r"^[a-z0-9][a-z0-9.+-]*$", p)]
+        if not pkgs:
+            raise SSHOpError("No Veeam Agent update is known. Press Check first.")
+        t = Target.from_row(row)
+        conn = await self._connect(job, t)
+        try:
+            await job.set_phase("Making sure no backup is running")
+            code, out = await self._veeam_cmd(conn, t, "sessions", timeout=120)
+            running = [s for s in veeam.parse_sessions(veeam.sections(out).get("SESSIONS", ""), "+0000")
+                       if s["state"] not in veeam.FINAL and s["type"].lower() == "backup"]
+            if running:
+                raise SSHOpError(f"A backup is running ({running[0]['job_name']}). Update Veeam Agent after it finishes.")
+            await job.set_phase(f"Updating {', '.join(pkgs)}")
+            cmd = f"apt-get {APT_OPTS} -y install --only-upgrade {' '.join(pkgs)}"
+            await job.log(f"$ sudo {cmd}", "cmd")
+            code, out = await run(conn, t, cmd, root=True, on_line=job.log, timeout=1800)
+            if code != 0:
+                raise SSHOpError(f"apt-get failed with exit code {code}. The log above shows why.")
+            await job.set_phase("Checking the Veeam service")
+            code, out = await run(conn, t, "systemctl is-active veeamservice 2>/dev/null || echo unknown", timeout=30)
+            await job.log(f"veeamservice: {out.strip()}")
+            facts = await gather_facts(conn, t, refresh=False)
+            self._store_facts(t.id, facts)
+            await self._check_veeam(None, conn, t)
+        finally:
+            conn.close()
+        new = json.loads(get_server(t.id)["veeam_json"] or "{}")
+        job.summary = f"Veeam Agent updated from {upd.get('from')} to {new.get('version') or upd.get('to')}."
+        if facts.reboot_required:
+            job.summary += " The server asks for a reboot."
         await job.log(job.summary, "result")
 
     def _store_release(self, sid: int, info: dict) -> None:
@@ -801,9 +1008,62 @@ def _scheduled_done(task: asyncio.Task) -> None:
         log.error("Scheduled check failed", exc_info=task.exception())
 
 
+async def poll_veeam(server_ids: list[int] | None = None) -> None:
+    """Read Veeam sessions on every server that has Veeam Agent, to report finished backups."""
+    rows = db.q("SELECT id FROM servers WHERE veeam_status IN ('ok','error')")
+    sem = asyncio.Semaphore(3)
+
+    async def one(sid: int) -> None:
+        async with sem:
+            row = get_server(sid)
+            if row is None:
+                return
+            t = Target.from_row(row)
+            try:
+                conn, _ = await connect(t)
+            except SSHOpError as exc:
+                veeam.store(sid, None, "error", str(exc))
+                publish_server(sid)
+                return
+            try:
+                code, out = await run(conn, t, f"{veeam.HELPER_PATH} sessions", root=True, timeout=120)
+                snap = veeam.parse_snapshot(out)
+                if snap.get("installed"):
+                    await manager._store_veeam(t, snap, None, conn)
+                    m = snap.get("mount")
+                    if m and m.get("started") and time.time() - m["started"] > veeam.MOUNT_MAX_AGE:
+                        await run(conn, t, f"{veeam.HELPER_PATH} unmount", root=True, timeout=120)
+                        log.info("Unmounted an idle restore point on %s", t.name)
+                else:
+                    veeam.store(sid, None, "none")
+            except SSHOpError as exc:
+                veeam.store(sid, None, "no_access" if "sudo refused" in str(exc) else "error", str(exc))
+            except Exception:
+                log.exception("Veeam poll failed for %s", t.name)
+            finally:
+                conn.close()
+            publish_server(sid)
+
+    ids = [r["id"] for r in rows if server_ids is None or r["id"] in server_ids]
+    await asyncio.gather(*(one(i) for i in ids), return_exceptions=True)
+
+
+_last_veeam_poll = 0.0
+
+
 async def scheduler_loop() -> None:
+    global _last_veeam_poll
     await asyncio.sleep(20)
     while True:
+        try:
+            minutes = max(5, int(db.get_setting("veeam_poll_minutes") or 15))
+            if time.time() - _last_veeam_poll >= minutes * 60:
+                _last_veeam_poll = time.time()
+                task = asyncio.create_task(poll_veeam())
+                _scheduled.add(task)
+                task.add_done_callback(_scheduled_done)
+        except Exception:
+            log.exception("Veeam poll scheduling failed")
         try:
             if db.get_setting("schedule_enabled"):
                 hours = float(db.get_setting("check_interval_hours") or 6)

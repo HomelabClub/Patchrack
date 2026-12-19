@@ -45,7 +45,7 @@ jobs:
           python-version: "3.13"
       - name: Run the tests
         if: steps.version.outputs.new == 'true'
-        run: pip install -r requirements-dev.txt && python -m pytest -q && node --check app/static/app.js
+        run: pip install -r requirements-dev.txt && python -m pytest -q && node --check app/static/app.js && node --check app/static/veeam.js
       - uses: docker/setup-qemu-action@v3
         if: steps.version.outputs.new == 'true'
       - uses: docker/setup-buildx-action@v3

@@ -163,11 +163,13 @@ def _wrap(t: Target, cmd: str, root: bool) -> str:
 
 
 async def run(conn, t: Target, cmd: str, *, root: bool = False, on_line: LineCb | None = None,
-              timeout: float = 600) -> tuple[int, str]:
+              timeout: float = 600, stdin: str | None = None) -> tuple[int, str]:
     full = _wrap(t, cmd, root)
     proc = await conn.create_process(full, stderr=asyncssh.STDOUT, encoding="utf-8", errors="replace")
     if root and t.become == "sudo_password":
         proc.stdin.write((t.sudo_password or "") + "\n")
+    if stdin:
+        proc.stdin.write(stdin)       # data for the command; never part of the command line
     proc.stdin.write_eof()
     out: list[str] = []
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (2026-12-19)
+
+Veeam Agent backups.
+
+- Machines with Veeam Agent for Linux (standalone) get a **Veeam Agent** line and a Veeam panel: create, edit and delete backup jobs (entire machine, volumes, or files and folders), turn schedules on and off, start a backup or active full and follow it live, and stop a running one.
+- Add, rescan and remove SMB and NFS shares as backup repositories.
+- Restore files: pick a restore point, browse it, and restore files and folders to where they were or to a new folder. Existing files are kept with a `~1~` ending. Restore points are unmounted after 2 hours without use.
+- A new **Backups** page with every job's history as one square per day, what needs attention, the oldest good backup and recent backups with their logs.
+- Notifications for failed backups (high priority), backups with warnings, missed backups and new Veeam Agent versions, each with its own switch. A message for every good backup is available but off by default.
+- Patchrack checks whether Veeam Agent is installed and whether apt has a newer version, and can install it.
+- The setup command installs `/usr/local/sbin/patchrack-veeam` and allows it in sudoers. Run each server's setup command again (open the server, **Setup command**).
+- Built from Veeam's documentation and tested against a simulated agent. Please report anything that looks off, with the output from the Agent tab's **Copy Veeam Agent output**.
+
 ## 0.3.1 (2026-11-17)
 
 - After an update, the browser now always loads the new interface. Before, it could keep using the previous version's files for hours, so new features didn't show until a hard refresh.

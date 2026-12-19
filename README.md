@@ -1,6 +1,6 @@
 # Homelab Club Patchrack
 
-Patchrack is a small self-hosted web app that keeps the Linux servers in your homelab up to date. It checks your Debian and Ubuntu servers and their Docker containers for updates, and installs them when you press a button.
+Patchrack is a small self-hosted web app that keeps the Linux servers in your homelab up to date. It checks your Debian and Ubuntu servers and their Docker containers for updates, and installs them when you press a button. On machines with Veeam Agent for Linux it also runs and watches your backups.
 
 ![The server list in Patchrack](docs/screenshots/servers.png)
 
@@ -13,21 +13,23 @@ Patchrack is a small self-hosted web app that keeps the Linux servers in your ho
 - **Automatic updates:** switch a server to automatic updates and it installs them itself, from a cron job at the time you choose, optionally followed by its Docker Compose containers. Patchrack reads the results and tells you what happened.
 - **Release upgrades:** spots when a new Ubuntu or Debian release is available, for example Ubuntu 26.04 LTS or Debian 13, and upgrades the server when you choose to, with safety checks first.
 - **Docker containers:** shows whether Docker is active, how many containers run and which have a newer image. Update them all or pick them by hand, and clean up unused images to free disk space.
-- **Notifications:** Pushover and Prowl, for new updates, finished or failed updates, new releases and unreachable servers.
-- **No agents:** servers are reached over SSH with a key. The only thing installed on them is a small, readable script for release upgrades.
+- **Veeam Agent backups:** for machines backed up with Veeam Agent for Linux, manage backup jobs, schedules and network shares (SMB and NFS), start a backup and follow it live, restore files from any restore point, and see your backup history on one dashboard. Patchrack also tells you when the agent has an update.
+- **Notifications:** Pushover and Prowl, for new updates, finished or failed updates, new releases, unreachable servers, and failed, warned or missed backups.
+- **No agents:** servers are reached over SSH with a key. The only things installed on them are small, readable helper scripts.
 - **Secrets encrypted:** SSH keys, passwords and tokens are encrypted at rest with AES-256-GCM.
 
 ![The Docker section of a server](docs/screenshots/docker.png)
 
 ## Project status
 
-Version 0.2 adds groups and release upgrades. It's used and tested in a homelab, but it's young. Try it on a server you can afford to experiment with first, and please [open an issue](../../issues) when something doesn't work.
+Version 0.4 adds Veeam Agent backups. It's used and tested in a homelab, but it's young. Try it on a server you can afford to experiment with first, and please [open an issue](../../issues) when something doesn't work.
 
 | Area | Tested on |
 |---|---|
 | Servers | Ubuntu 24.04. Debian 12 uses the same tools but hasn't been tested yet. |
 | Release upgrades | Tested against a simulated upgrader only. Try your first real one on a test VM. |
 | Docker | Docker Engine 29, Docker Compose v2 stacks and plain `docker run` containers |
+| Veeam Agent | Built from Veeam's documentation for Veeam Agent for Linux 13 and tested against a simulated agent only. Try it on one machine first. |
 | Patchrack host | Linux, and Windows with Docker Desktop |
 
 ## Install
@@ -94,16 +96,17 @@ The setup command:
 - creates a `patchrack` user and adds Patchrack's public key to it
 - installs `/usr/local/sbin/patchrack-release-upgrade`, the script that runs release upgrades (see [Release upgrades](#release-upgrades))
 - installs `/usr/local/sbin/patchrack-auto-update`, the script for automatic updates (see [Automatic updates](#automatic-updates)). It does nothing until you turn automatic updates on.
-- adds `/etc/sudoers.d/patchrack`, which lets that user run only `apt-get`, `dpkg --configure -a`, `systemctl reboot`, the release upgrade and automatic update scripts and, when Docker is installed, `docker`, without a password. The file is checked with `visudo` before it's installed.
+- installs `/usr/local/sbin/patchrack-veeam`, the script Patchrack uses to talk to Veeam Agent (see [Veeam Agent backups](#veeam-agent-backups)). On a machine without Veeam Agent it only reports that the agent isn't there.
+- adds `/etc/sudoers.d/patchrack`, which lets that user run only `apt-get`, `dpkg --configure -a`, `systemctl reboot`, the release upgrade, automatic update and Veeam scripts and, when Docker is installed, `docker`, without a password. The file is checked with `visudo` before it's installed.
 
-It doesn't change existing users, passwords, SSH settings or anything else. If you install Docker later, or after updating Patchrack to a version that adds a script (0.2.0, 0.3.0), run the command again. Running it twice is safe.
+It doesn't change existing users, passwords, SSH settings or anything else. If you install Docker later, or after updating Patchrack to a version that adds a script (0.2.0, 0.3.0, 0.4.0), run the command again. Running it twice is safe.
 
 To remove Patchrack's access from a server:
 
 ```bash
 patchrack-auto-update disable 2>/dev/null
 userdel -r patchrack
-rm /etc/sudoers.d/patchrack /usr/local/sbin/patchrack-release-upgrade /usr/local/sbin/patchrack-auto-update
+rm /etc/sudoers.d/patchrack /usr/local/sbin/patchrack-release-upgrade /usr/local/sbin/patchrack-auto-update /usr/local/sbin/patchrack-veeam
 ```
 
 If you'd rather use your own user and key, choose **Use my own private key** and pick how sudo works for that user.
@@ -178,13 +181,35 @@ Not checked or updated:
 
 Patchrack doesn't change your compose files. Rootless Docker and Podman aren't supported yet.
 
+## Veeam Agent backups
+
+For physical machines backed up with [Veeam Agent for Linux](https://www.veeam.com/linux-backup-free.html) in standalone mode. You install the agent yourself; Patchrack finds it at the next check and shows a **Veeam Agent** line on the server. Click it, or choose **Manage backups**, to open the Veeam panel.
+
+- **Jobs:** create, edit and delete backup jobs: the entire machine, specific volumes, or files and folders, with folders and file masks to skip, how many days to keep, compression and pre- and post-job scripts. Turn a job's schedule on or off, start a backup or an active full backup, and follow its log live. A running backup can be stopped.
+- **Repositories:** add SMB and NFS shares as backup targets, rescan them or remove them. Veeam refuses to remove a share a job still uses.
+- **Restore files:** pick a restore point, browse its files, tick what you want and restore it to where it was or to a new folder. A file that already exists is kept with a `~1~` ending next to the restored one. Volume and bare-metal restores still go through Veeam's recovery media.
+- **Agent:** the installed version and packages, the license and whether apt has a newer Veeam Agent. **Update Veeam Agent** installs it, but never while a backup runs.
+
+The **Backups** page shows every machine's jobs as one square per day (good, warnings, failed, no backup), the last result and a list of recent backups. Click a square or a row for its log.
+
+Good to know:
+
+- **Run the setup command again** on each machine after updating to 0.4.0, so the Veeam script and its sudo rule are installed.
+- **Share passwords:** Patchrack doesn't keep the SMB password. It passes it once to Veeam Agent, which stores it on the machine to connect at every backup.
+- **Encryption** asks for its password interactively, so Patchrack can't set it. The job form shows the command to run on the machine.
+- **Pre- and post-job scripts** must be files owned by root that only root can change.
+- **Restore points** are mounted read-only at `/mnt/patchrack-restore`, one at a time. Patchrack unmounts them after 2 hours without use.
+- **Agent updates:** apt only sees new versions when Veeam's package repository is set up on the machine (the `veeam-release` package from Veeam's download page). The Agent tab tells you when it isn't.
+- **How often:** Patchrack looks for finished backups every 15 minutes (Settings, **Veeam backups**), and also at every check of the server. A backup is "missed" when a scheduled job has had no good backup for longer than its schedule allows plus 3 hours.
+- **Not tested against a real agent yet.** If something looks wrong, open the Agent tab, choose **Copy Veeam Agent output** and include it in an issue.
+
 ## Notifications
 
 **Pushover:** create an application at pushover.net to get an API token, and copy your user key from the dashboard. Paste both under Settings, turn Pushover on and press **Send test**.
 
 **Prowl:** create an API key at prowlapp.com under API Keys, paste it, turn Prowl on and press **Send test**.
 
-Scheduled checks send one summary message when new updates appear, not one per server. Container updates and new releases get their own messages, which you can turn off separately.
+Scheduled checks send one summary message when new updates appear, not one per server. Container updates and new releases get their own messages, which you can turn off separately. So do backups: failed backups (high priority), backups with warnings, missed backups and Veeam Agent updates are on by default; a message for every good backup is off.
 
 ## Updating Patchrack
 
